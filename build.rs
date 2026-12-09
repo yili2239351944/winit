@@ -14,15 +14,7 @@ fn main() {
         windows_platform: { target_os = "windows" },
         ohos_platform: { all(target_os = "linux", target_env = "ohos") },
         apple: { any(target_os = "ios", target_os = "macos") },
-        free_unix: {
-            all(
-                unix,
-                not(apple),
-                not(android_platform),
-                not(ohos_platform),
-                not(target_os = "emscripten"),
-            )
-        },
+        free_unix: { all(unix, not(apple), not(android_platform), not(ohos_platform), not(target_os = "emscripten")) },
         redox: { target_os = "redox" },
 
         // Native displays.
