@@ -78,7 +78,7 @@ impl<T: 'static> EventLoop<T> {
                 },
             })
             .ok_or_else(|| {
-                EventLoopError::OsError(error::OsError::new(
+                EventLoopError::Os(error::OsError::new(
                     line!(),
                     file!(),
                     OsError::new(
