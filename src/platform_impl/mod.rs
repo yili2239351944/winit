@@ -10,7 +10,8 @@ mod linux;
 #[cfg(macos_platform)]
 mod macos;
 #[cfg(ohos_platform)]
-mod ohos;
+// `pub(crate)` so `crate::platform::ohos` can reach the backend's setters.
+pub(crate) mod ohos;
 #[cfg(orbital_platform)]
 mod orbital;
 #[cfg(web_platform)]

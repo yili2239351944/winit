@@ -118,6 +118,12 @@ softbuffer = { version = "0.4.0", default-features = false, features = [
 android-activity = "0.6.0"
 ndk = { version = "0.9.0", default-features = false }
 
+# OpenHarmony (OHOS): ability-framework integration. The `#[ability]` entry
+# thread must register callbacks and return, so the backend is
+# register-and-return (see `platform_impl/ohos`).
+[target.'cfg(all(target_os = "linux", target_env = "ohos"))'.dependencies]
+openharmony-ability = "=1.0.0-beta.6"
+
 [target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
 block2 = "0.5.1"
 core-foundation = "0.9.3"

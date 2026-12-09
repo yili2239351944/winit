@@ -21,6 +21,9 @@ pub mod windows;
 #[cfg(any(x11_platform, docsrs))]
 pub mod x11;
 
+#[cfg(ohos_platform)]
+pub mod ohos;
+
 #[cfg(any(
     windows_platform,
     macos_platform,
