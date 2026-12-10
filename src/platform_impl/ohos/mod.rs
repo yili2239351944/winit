@@ -9,6 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use openharmony_ability as oha;
+use oha::arkui::arkui_input_binding::{UIInputAction, UIInputToolType};
+use oha::xcomponent::{
+    Action, KeyEventData, Keycode, MouseAction, MouseButton as OhosMouseButton, MouseEventData,
+    TouchEvent as OhosTouchEvent, TouchEventData,
+};
 
 use tracing::{trace, warn};
 
@@ -18,6 +23,7 @@ use crate::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use crate::error;
 use crate::error::EventLoopError;
 use crate::event;
+use crate::keyboard::ModifiersState;
 use crate::event_loop::{self, ControlFlow, DeviceEvents};
 use crate::platform_impl::Fullscreen;
 use crate::window::{
@@ -30,9 +36,7 @@ pub(crate) use crate::cursor::{
 };
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
 
-// OHOS keycode translation table; wired into `Event::Input` handling in M2.4
-// and kept compile-checked from M2.3 onwards.
-#[allow(dead_code)]
+// OHOS keycode translation table used by the `Event::Input` handlers below.
 mod keycodes;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(false);
@@ -188,6 +192,29 @@ struct IterationState {
     wait_started: Option<Instant>,
     /// Whether `Event::Resumed` was already dispatched.
     resumed: bool,
+    /// Input translation state (modifiers, locks, held keys, pointer).
+    input: InputState,
+}
+
+/// Per-process input bookkeeping for the ability callback.
+#[derive(Default)]
+struct InputState {
+    /// Currently active modifier flags, derived from the per-side slots.
+    modifiers: ModifiersState,
+    caps_lock: bool,
+    num_lock: bool,
+    /// Physical keys currently held; used for lock-key edge detection.
+    pressed_keys: Vec<Keycode>,
+    /// The pointer is inside the window; gates `CursorEntered`/`CursorLeft`.
+    mouse_inside: bool,
+    lshift: bool,
+    rshift: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    lmeta: bool,
+    rmeta: bool,
 }
 
 /// Surface state shared between the ability callbacks and the winit
@@ -429,11 +456,18 @@ fn single_iteration<T: 'static>(
             state.destroyed = true;
             dispatch_event(app, window_target, event::Event::LoopExiting);
         },
+        oha::Event::Input(input) => {
+            handle_input_event(window_target, app, state, p, input);
+        },
+        // The IME panel height changed; winit has no window event for it.
+        oha::Event::KeyboardEvent(height) => {
+            trace!("OHOS IME keyboard height: {height}");
+        },
         // The waker only schedules a callback; the user events themselves are
         // drained below.
         oha::Event::UserEvent => {},
         other => {
-            trace!("OHOS: {:?} deferred to M2.4+", other.as_str());
+            trace!("OHOS: {:?} unhandled", other.as_str());
         },
     }
 
@@ -445,6 +479,660 @@ fn single_iteration<T: 'static>(
     // This is always the last event we dispatch before the loop idles again.
     dispatch_event(app, window_target, event::Event::AboutToWait);
     state.wait_started = Some(Instant::now());
+}
+
+/// Dispatch a [`event::WindowEvent`] to the single OHOS window.
+fn dispatch_window_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    event: event::WindowEvent,
+) {
+    dispatch_event(
+        app,
+        window_target,
+        event::Event::WindowEvent {
+            window_id: window::WindowId(WindowId),
+            event,
+        },
+    );
+}
+
+/// Translate an OHOS input event into winit `WindowEvent`s.
+///
+/// Input may arrive before the user's window exists or while suspended
+/// (startup order is `SurfaceCreate` -> `GainedFocus` -> `Resume`);
+/// delivering `WindowEvent`s then would hit consumers (eframe) in a state
+/// where they treat any window event as fatal, so drop it instead.
+fn handle_input_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    state: &mut IterationState,
+    p: &ActiveEventLoop,
+    input: oha::InputEvent,
+) {
+    if !lock_window_state(&p.window_state).window_created || !state.resumed {
+        trace!("OHOS: dropping input before the window is ready: {input:?}");
+        return;
+    }
+    match input {
+        oha::InputEvent::XComponent(xcomponent_event) => {
+            handle_xcomponent_input_event(window_target, app, &mut state.input, xcomponent_event);
+        },
+        oha::InputEvent::Ime(ime_event) => {
+            handle_ime_event(window_target, app, &mut state.input, ime_event);
+        },
+        oha::InputEvent::ArkUi(arkui_event) => {
+            handle_arkui_input_event(window_target, app, arkui_event);
+        },
+    }
+}
+
+/// Raw XComponent callback input: touch, mouse, hover, and physical keys.
+fn handle_xcomponent_input_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    event: oha::XComponentInputEvent,
+) {
+    match event {
+        oha::XComponentInputEvent::Touch(touch) => {
+            handle_touch_event(window_target, app, &touch);
+        },
+        oha::XComponentInputEvent::Mouse(mouse) => {
+            handle_mouse_event(window_target, app, input, &mouse);
+        },
+        oha::XComponentInputEvent::Hover(hovered) => {
+            handle_hover_event(window_target, app, input, hovered);
+        },
+        oha::XComponentInputEvent::Key(key) => {
+            handle_key_event(window_target, app, input, &key);
+        },
+    }
+}
+
+/// Deliver a winit [`event::WindowEvent::Touch`] for one contact point.
+#[allow(clippy::too_many_arguments)]
+fn emit_touch_point<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    action: OhosTouchEvent,
+    finger_id: i32,
+    x: f32,
+    y: f32,
+    raw_force: f32,
+    raw_device_id: i64,
+) {
+    let phase = match action {
+        OhosTouchEvent::Down => event::TouchPhase::Started,
+        OhosTouchEvent::Move => event::TouchPhase::Moved,
+        OhosTouchEvent::Up => event::TouchPhase::Ended,
+        OhosTouchEvent::Cancel => event::TouchPhase::Cancelled,
+        OhosTouchEvent::Unknown => return,
+    };
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::Touch(event::Touch {
+            device_id: event::DeviceId(DeviceId(raw_device_id as i32)),
+            phase,
+            location: PhysicalPosition::new(f64::from(x), f64::from(y)),
+            force: Some(event::Force::Normalized(normalized_force(raw_force))),
+            id: finger_id.max(0) as u64,
+        }),
+    );
+}
+
+/// Translate an OHOS touch event into per-contact `Touch` window events.
+///
+/// `Down`/`Up` describe a single contact, resolved from `touch_points` when
+/// the system supplies them. `Move`/`Cancel` describe every active contact,
+/// so each point is replayed individually (the mouse tool point is already
+/// filtered out by `openharmony-ability`).
+fn handle_touch_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    event: &TouchEventData,
+) {
+    match event.event_type {
+        OhosTouchEvent::Move | OhosTouchEvent::Cancel => {
+            if event.touch_points.is_empty() {
+                emit_touch_point(
+                    window_target,
+                    app,
+                    event.event_type,
+                    event.id,
+                    event.x,
+                    event.y,
+                    event.force,
+                    event.device_id,
+                );
+            } else {
+                for point in &event.touch_points {
+                    emit_touch_point(
+                        window_target,
+                        app,
+                        point.event_type,
+                        point.id,
+                        point.x,
+                        point.y,
+                        point.force,
+                        event.device_id,
+                    );
+                }
+            }
+        },
+        OhosTouchEvent::Down | OhosTouchEvent::Up => {
+            if let Some(point) = event.touch_points.iter().find(|point| point.id == event.id) {
+                emit_touch_point(
+                    window_target,
+                    app,
+                    point.event_type,
+                    point.id,
+                    point.x,
+                    point.y,
+                    point.force,
+                    event.device_id,
+                );
+            } else {
+                emit_touch_point(
+                    window_target,
+                    app,
+                    event.event_type,
+                    event.id,
+                    event.x,
+                    event.y,
+                    event.force,
+                    event.device_id,
+                );
+            }
+        },
+        OhosTouchEvent::Unknown => trace!("Ignoring an OHOS touch event with unknown action"),
+    }
+}
+
+/// Map an OHOS mouse button to the winit model.
+fn map_mouse_button(button: OhosMouseButton) -> event::MouseButton {
+    match button {
+        OhosMouseButton::LeftButton => event::MouseButton::Left,
+        OhosMouseButton::RightButton => event::MouseButton::Right,
+        OhosMouseButton::MiddleButton => event::MouseButton::Middle,
+        OhosMouseButton::BackButton => event::MouseButton::Back,
+        OhosMouseButton::ForwardButton => event::MouseButton::Forward,
+        _ => event::MouseButton::Other(0),
+    }
+}
+
+/// Dispatch `CursorEntered` on the pointer's first observation.
+fn ensure_mouse_entered<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    device_id: event::DeviceId,
+) {
+    if input.mouse_inside {
+        return;
+    }
+    input.mouse_inside = true;
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::CursorEntered { device_id },
+    );
+}
+
+/// Dispatch `CursorLeft` when the pointer leaves the XComponent.
+fn handle_hover_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    hovered: bool,
+) {
+    let device_id = event::DeviceId(DeviceId(0));
+    if hovered {
+        ensure_mouse_entered(window_target, app, input, device_id);
+    } else if input.mouse_inside {
+        input.mouse_inside = false;
+        dispatch_window_event(
+            window_target,
+            app,
+            event::WindowEvent::CursorLeft { device_id },
+        );
+    }
+}
+
+/// Translate an OHOS mouse event into cursor motion / button window events.
+fn handle_mouse_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    mouse_event: &MouseEventData,
+) {
+    let device_id = event::DeviceId(DeviceId(0));
+    let position = PhysicalPosition::new(f64::from(mouse_event.x), f64::from(mouse_event.y));
+
+    if matches!(
+        mouse_event.action,
+        MouseAction::Press | MouseAction::Release | MouseAction::Move
+    ) {
+        ensure_mouse_entered(window_target, app, input, device_id);
+    }
+
+    match mouse_event.action {
+        MouseAction::Move => {
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::CursorMoved { device_id, position },
+            );
+        },
+        MouseAction::Press | MouseAction::Release => {
+            let pressed = mouse_event.action == MouseAction::Press;
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::MouseInput {
+                    device_id,
+                    state: if pressed {
+                        event::ElementState::Pressed
+                    } else {
+                        event::ElementState::Released
+                    },
+                    button: map_mouse_button(mouse_event.button),
+                },
+            );
+        },
+        _ => trace!(
+            "Ignoring an OHOS mouse action: {:?}",
+            mouse_event.action
+        ),
+    }
+}
+
+/// Track held keys and flip lock state on lock-key press edges.
+fn sync_key_state(input: &mut InputState, keycode: Keycode, state: event::ElementState) {
+    match state {
+        event::ElementState::Pressed => {
+            let held = input.pressed_keys.contains(&keycode);
+            if !held {
+                input.pressed_keys.push(keycode);
+            }
+            if !held && keycode == Keycode::CapsLock {
+                input.caps_lock = !input.caps_lock;
+            }
+            if !held && keycode == Keycode::NumLock {
+                input.num_lock = !input.num_lock;
+            }
+        },
+        event::ElementState::Released => {
+            input.pressed_keys.retain(|code| *code != keycode);
+        },
+    }
+}
+
+/// Update the per-side modifier slots; recomputes the aggregate flags when a
+/// slot flips. OHOS reports no left/right distinction in the aggregate, so
+/// Meta maps onto winit 0.30's `SUPER` like the keycode table does.
+fn update_modifiers(input: &mut InputState, keycode: Keycode, state: event::ElementState) {
+    let pressed = state.is_pressed();
+    let changed = match keycode {
+        Keycode::ShiftLeft => {
+            let before = input.lshift;
+            input.lshift = pressed;
+            before != pressed
+        },
+        Keycode::ShiftRight => {
+            let before = input.rshift;
+            input.rshift = pressed;
+            before != pressed
+        },
+        Keycode::CtrlLeft => {
+            let before = input.lctrl;
+            input.lctrl = pressed;
+            before != pressed
+        },
+        Keycode::CtrlRight => {
+            let before = input.rctrl;
+            input.rctrl = pressed;
+            before != pressed
+        },
+        Keycode::AltLeft => {
+            let before = input.lalt;
+            input.lalt = pressed;
+            before != pressed
+        },
+        Keycode::AltRight => {
+            let before = input.ralt;
+            input.ralt = pressed;
+            before != pressed
+        },
+        Keycode::MetaLeft => {
+            let before = input.lmeta;
+            input.lmeta = pressed;
+            before != pressed
+        },
+        Keycode::MetaRight => {
+            let before = input.rmeta;
+            input.rmeta = pressed;
+            before != pressed
+        },
+        _ => return,
+    };
+    if !changed {
+        return;
+    }
+    let mut modifiers = ModifiersState::empty();
+    if input.lshift || input.rshift {
+        modifiers.insert(ModifiersState::SHIFT);
+    }
+    if input.lctrl || input.rctrl {
+        modifiers.insert(ModifiersState::CONTROL);
+    }
+    if input.lalt || input.ralt {
+        modifiers.insert(ModifiersState::ALT);
+    }
+    if input.lmeta || input.rmeta {
+        modifiers.insert(ModifiersState::SUPER);
+    }
+    input.modifiers = modifiers;
+}
+
+/// Translate a physical key transition into `KeyboardInput` (plus a leading
+/// `ModifiersChanged` when a modifier slot flipped).
+fn emit_key_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    keycode: Keycode,
+    state: event::ElementState,
+    device_id: event::DeviceId,
+    is_synthetic: bool,
+) {
+    let modifiers_before = input.modifiers;
+    update_modifiers(input, keycode, state);
+    if input.modifiers != modifiers_before {
+        dispatch_window_event(
+            window_target,
+            app,
+            event::WindowEvent::ModifiersChanged(input.modifiers.into()),
+        );
+    }
+
+    let logical_key = keycodes::resolve_logical_key(
+        keycode,
+        None,
+        input.modifiers.shift_key(),
+        input.caps_lock,
+        input.num_lock,
+    );
+    let text = keycodes::resolve_key_text(&logical_key, state, input.modifiers, None);
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::KeyboardInput {
+            device_id,
+            event: event::KeyEvent {
+                physical_key: keycodes::to_physical_key(keycode),
+                logical_key,
+                text,
+                location: keycodes::to_location(keycode),
+                state,
+                repeat: false,
+                platform_specific: KeyEventExtra {},
+            },
+            is_synthetic,
+        },
+    );
+}
+
+/// Emit a pressed/released pair for a key the IME or system injected.
+fn emit_synthetic_key<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    keycode: Keycode,
+) {
+    for state in [event::ElementState::Pressed, event::ElementState::Released] {
+        sync_key_state(input, keycode, state);
+        emit_key_event(
+            window_target,
+            app,
+            input,
+            keycode,
+            state,
+            event::DeviceId(DeviceId::dummy()),
+            true,
+        );
+    }
+}
+
+/// Translate an OHOS key event from the XComponent callback.
+fn handle_key_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    key: &KeyEventData,
+) {
+    let state = match key.action {
+        Action::Down => event::ElementState::Pressed,
+        Action::Up => event::ElementState::Released,
+        Action::Unknown => {
+            trace!("Ignoring an OHOS key event with unknown action");
+            return;
+        },
+    };
+    sync_key_state(input, key.code, state);
+    emit_key_event(
+        window_target,
+        app,
+        input,
+        key.code,
+        state,
+        event::DeviceId(DeviceId(key.device_id as i32)),
+        false,
+    );
+}
+
+/// Translate an IME deletion request into synthetic key pairs.
+///
+/// winit 0.30 has no `Ime::DeleteSurrounding`; key presses let the
+/// application apply its own deletion rules.
+fn handle_ime_deletion<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    backward: bool,
+    count: usize,
+) {
+    let key = if backward { Keycode::Del } else { Keycode::ForwardDel };
+    for _ in 0..count {
+        emit_synthetic_key(window_target, app, input, key);
+    }
+}
+
+/// Translate IME panel events into winit `Ime` events and synthetic keys.
+fn handle_ime_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    event: oha::ImeEvent,
+) {
+    match event {
+        oha::ImeEvent::TextInputEvent(data) => {
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::Ime(event::Ime::Commit(data.text.clone())),
+            );
+        },
+        oha::ImeEvent::PreviewTextEvent { text, .. } => {
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::Ime(event::Ime::Preedit(
+                    text.clone(),
+                    Some((text.len(), text.len())),
+                )),
+            );
+        },
+        oha::ImeEvent::FinishPreviewEvent => {
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::Ime(event::Ime::Preedit(String::new(), None)),
+            );
+        },
+        oha::ImeEvent::BackspaceEvent(count) => {
+            handle_ime_deletion(window_target, app, input, true, count.max(0) as usize);
+        },
+        oha::ImeEvent::DeleteForwardEvent(count) => {
+            handle_ime_deletion(window_target, app, input, false, count.max(0) as usize);
+        },
+        oha::ImeEvent::MoveCursorEvent(direction) => {
+            let key = match direction {
+                oha::ime::Direction::Left => Some(Keycode::DpadLeft),
+                oha::ime::Direction::Right => Some(Keycode::DpadRight),
+                oha::ime::Direction::Up => Some(Keycode::DpadUp),
+                oha::ime::Direction::Down => Some(Keycode::DpadDown),
+                oha::ime::Direction::None => None,
+            };
+            if let Some(key) = key {
+                emit_synthetic_key(window_target, app, input, key);
+            }
+        },
+        oha::ImeEvent::ExtendActionEvent(action) => {
+            let (key, select_all) = match action {
+                oha::ime::Action::Copy => (Keycode::Copy, false),
+                oha::ime::Action::Cut => (Keycode::Cut, false),
+                oha::ime::Action::Paste => (Keycode::Paste, false),
+                oha::ime::Action::SelectAll => (Keycode::A, true),
+            };
+            let modifiers = input.modifiers;
+            if select_all {
+                input.modifiers |= ModifiersState::CONTROL;
+                dispatch_window_event(
+                    window_target,
+                    app,
+                    event::WindowEvent::ModifiersChanged(input.modifiers.into()),
+                );
+            }
+            emit_synthetic_key(window_target, app, input, key);
+            if select_all {
+                input.modifiers = modifiers;
+                dispatch_window_event(
+                    window_target,
+                    app,
+                    event::WindowEvent::ModifiersChanged(input.modifiers.into()),
+                );
+            }
+        },
+        // winit has no portable selection event.
+        oha::ImeEvent::SelectionEvent { .. } => {
+            trace!("Ignoring an OHOS IME selection event");
+        },
+        oha::ImeEvent::EnterEvent(_) => {
+            emit_synthetic_key(window_target, app, input, Keycode::Enter);
+        },
+        oha::ImeEvent::ImeStatusEvent(status) => match status {
+            oha::ime::KeyboardStatus::Show => {
+                dispatch_window_event(
+                    window_target,
+                    app,
+                    event::WindowEvent::Ime(event::Ime::Enabled),
+                );
+            },
+            oha::ime::KeyboardStatus::Hide => {
+                dispatch_window_event(
+                    window_target,
+                    app,
+                    event::WindowEvent::Ime(event::Ime::Disabled),
+                );
+            },
+            oha::ime::KeyboardStatus::None => {
+                trace!("Ignoring an empty OHOS IME status event");
+            },
+        },
+    }
+}
+
+/// Map an ArkUI pointer action onto a winit touch phase.
+fn touch_phase_from_arkui(action: UIInputAction) -> event::TouchPhase {
+    match action {
+        UIInputAction::Down => event::TouchPhase::Started,
+        UIInputAction::Move => event::TouchPhase::Moved,
+        UIInputAction::Up => event::TouchPhase::Ended,
+        UIInputAction::Cancel => event::TouchPhase::Cancelled,
+        #[allow(unreachable_patterns)]
+        _ => event::TouchPhase::Moved,
+    }
+}
+
+/// Translate a wheel / touchpad axis event into `MouseWheel`.
+fn handle_axis_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    event: &oha::AxisEventData,
+) {
+    let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
+    // A wheel notch arrives as a complete Down/Move/Up sequence in one
+    // frame. It is a discrete scroll, not a touchpad gesture, so only the
+    // Move segment carries the notch.
+    if mouse_wheel && event.pointer.action != UIInputAction::Move {
+        return;
+    }
+    // OHOS wheel values are degrees (15 per notch); touchpads use pixels.
+    // Positive OHOS values scroll down/right, opposite winit's convention.
+    let delta = if mouse_wheel {
+        event::MouseScrollDelta::LineDelta(
+            (-event.delta_x / 15.0) as f32,
+            (-event.delta_y / 15.0) as f32,
+        )
+    } else {
+        event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            -event.delta_x,
+            -event.delta_y,
+        ))
+    };
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::MouseWheel {
+            device_id: event::DeviceId(DeviceId(0)),
+            delta,
+            phase: if mouse_wheel {
+                event::TouchPhase::Moved
+            } else {
+                touch_phase_from_arkui(event.pointer.action)
+            },
+        },
+    );
+}
+
+/// Handle ArkUI stream input. RawXComponent delivery covers pointer and key
+/// input, so only the axis (wheel/touchpad scroll) stream is translated.
+fn handle_arkui_input_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    event: oha::ArkUiInputEvent,
+) {
+    match event {
+        oha::ArkUiInputEvent::Axis(axis) => {
+            handle_axis_event(window_target, app, &axis);
+        },
+        // Focus is already covered by the ability's GainedFocus/LostFocus
+        // lifecycle; pointer/gesture events duplicate the raw stream.
+        other => {
+            trace!("OHOS: ignoring ArkUI input metadata: {other:?}");
+        },
+    }
+}
+
+/// Normalize an OHOS touch force reading into `[0, 1]`.
+fn normalized_force(force: f32) -> f64 {
+    if force.is_finite() {
+        force.clamp(0.0, 1.0) as f64
+    } else {
+        0.0
+    }
 }
 
 pub struct EventLoopProxy<T: 'static> {
