@@ -2,9 +2,10 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt::{self, Display, Formatter};
 use std::marker::PhantomData;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use openharmony_ability as oha;
@@ -28,6 +29,11 @@ pub(crate) use crate::cursor::{
     NoCustomCursor as PlatformCustomCursor, NoCustomCursor as PlatformCustomCursorSource,
 };
 pub(crate) use crate::icon::NoIcon as PlatformIcon;
+
+// OHOS keycode translation table; wired into `Event::Input` handling in M2.4
+// and kept compile-checked from M2.3 onwards.
+#[allow(dead_code)]
+mod keycodes;
 
 static HAS_FOCUS: AtomicBool = AtomicBool::new(false);
 
@@ -95,6 +101,7 @@ impl<T: 'static> EventLoop<T> {
             window_target: event_loop::ActiveEventLoop {
                 p: ActiveEventLoop {
                     openharmony_app: openharmony_app.clone(),
+                    window_state: Arc::new(Mutex::new(WindowState::default())),
                     control_flow: Cell::new(ControlFlow::default()),
                     exit: Cell::new(false),
                 },
@@ -183,6 +190,42 @@ struct IterationState {
     resumed: bool,
 }
 
+/// Surface state shared between the ability callbacks and the winit
+/// [`Window`].
+#[derive(Debug)]
+struct WindowState {
+    /// Native surface captured between `SurfaceCreate` and `SurfaceDestroy`.
+    raw_window: Option<oha::xcomponent::RawWindow>,
+    /// Content-rect (drawing area) size in physical pixels.
+    size: PhysicalSize<u32>,
+    /// DPI scale factor reported by the ability.
+    scale_factor: f64,
+    /// Set when the user created a winit `Window`; gates `WindowEvent`s so
+    /// consumers that create their window in `Resumed` (eframe) never observe
+    /// window events before they are ready.
+    window_created: bool,
+    /// `request_redraw` was called; cleared once `RedrawRequested` is sent.
+    redraw_pending: bool,
+}
+
+impl Default for WindowState {
+    fn default() -> Self {
+        WindowState {
+            raw_window: None,
+            size: PhysicalSize::new(0, 0),
+            scale_factor: 1.0,
+            window_created: false,
+            redraw_pending: false,
+        }
+    }
+}
+
+type SharedWindowState = Arc<Mutex<WindowState>>;
+
+fn lock_window_state(state: &SharedWindowState) -> MutexGuard<'_, WindowState> {
+    state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn dispatch_event<T: 'static>(
     app: &mut dyn ApplicationHandler<T>,
     window_target: &event_loop::ActiveEventLoop,
@@ -208,17 +251,75 @@ fn dispatch_event<T: 'static>(
 fn dispatch_focused<T: 'static>(
     app: &mut dyn ApplicationHandler<T>,
     window_target: &event_loop::ActiveEventLoop,
+    p: &ActiveEventLoop,
+    state: &IterationState,
     focused: bool,
 ) {
     HAS_FOCUS.store(focused, Ordering::Relaxed);
-    dispatch_event(
-        app,
-        window_target,
-        event::Event::WindowEvent {
-            window_id: window::WindowId(WindowId),
-            event: event::WindowEvent::Focused(focused),
-        },
-    );
+    // Focus flips arrive before the user's window exists (startup order is
+    // GainedFocus -> Resume) and while suspended; delivering `Focused` then
+    // would hit consumers (eframe) in a state where they treat any
+    // `WindowEvent` as fatal.
+    let deliverable =
+        lock_window_state(&p.window_state).window_created && state.resumed;
+    if deliverable {
+        dispatch_event(
+            app,
+            window_target,
+            event::Event::WindowEvent {
+                window_id: window::WindowId(WindowId),
+                event: event::WindowEvent::Focused(focused),
+            },
+        );
+    }
+}
+
+/// Dispatch `Event::Resumed` at most once between suspend cycles.
+fn ensure_resumed<T: 'static>(
+    app: &mut dyn ApplicationHandler<T>,
+    window_target: &event_loop::ActiveEventLoop,
+    state: &mut IterationState,
+) {
+    if !state.resumed {
+        state.resumed = true;
+        dispatch_event(app, window_target, event::Event::Resumed);
+    }
+}
+
+/// Dispatch `Event::Suspended` at most once per resume cycle.
+fn ensure_suspended<T: 'static>(
+    app: &mut dyn ApplicationHandler<T>,
+    window_target: &event_loop::ActiveEventLoop,
+    state: &mut IterationState,
+) {
+    if state.resumed {
+        state.resumed = false;
+        dispatch_event(app, window_target, event::Event::Suspended);
+    }
+}
+
+/// Deliver `WindowEvent::Resized` for the shared surface size, gated on the
+/// user's window existing and being active.
+fn deliver_resized<T: 'static>(
+    app: &mut dyn ApplicationHandler<T>,
+    window_target: &event_loop::ActiveEventLoop,
+    p: &ActiveEventLoop,
+    state: &IterationState,
+) {
+    let (created, size) = {
+        let ws = lock_window_state(&p.window_state);
+        (ws.window_created, ws.size)
+    };
+    if created && state.resumed {
+        dispatch_event(
+            app,
+            window_target,
+            event::Event::WindowEvent {
+                window_id: window::WindowId(WindowId),
+                event: event::WindowEvent::Resized(size),
+            },
+        );
+    }
 }
 
 /// One wake-up of the OHOS ability event loop.
@@ -234,6 +335,8 @@ fn single_iteration<T: 'static>(
     }
     trace!("OHOS main event: {:?}", main_event.as_str());
 
+    let p = &window_target.p;
+
     let cause = if state.loop_running {
         event::StartCause::WaitCancelled {
             start: state.wait_started.unwrap_or_else(Instant::now),
@@ -246,19 +349,81 @@ fn single_iteration<T: 'static>(
     dispatch_event(app, window_target, event::Event::NewEvents(cause));
 
     match main_event {
-        oha::Event::GainedFocus => dispatch_focused(app, window_target, true),
-        oha::Event::WindowFocusChanged { focused, .. } => {
-            dispatch_focused(app, window_target, focused)
+        oha::Event::SurfaceCreate => {
+            let raw_window = p.openharmony_app.native_window();
+            let rect = p.openharmony_app.content_rect();
+            let scale = p.openharmony_app.scale();
+            trace!(
+                "OHOS surface created: {:?}x{:?} @ scale {scale}",
+                rect.width,
+                rect.height
+            );
+            {
+                let mut ws = lock_window_state(&p.window_state);
+                // The liveness contract of `RawWindow` is exactly
+                // `SurfaceCreate` -> `SurfaceDestroy`, which is what we track.
+                if raw_window.is_some() {
+                    ws.raw_window = raw_window;
+                }
+                ws.size = PhysicalSize::new(rect.width.max(0) as u32, rect.height.max(0) as u32);
+                ws.scale_factor = if scale > 0.0 { scale as f64 } else { 1.0 };
+            }
+            // Consumers (eframe) create their window in `Resumed`; the
+            // surface exists by then, so the native handle is ready.
+            ensure_resumed(app, window_target, state);
+            deliver_resized(app, window_target, p, state);
         },
-        oha::Event::LostFocus => dispatch_focused(app, window_target, false),
+        oha::Event::SurfaceDestroy | oha::Event::WindowDestroy => {
+            trace!("OHOS surface destroyed");
+            {
+                let mut ws = lock_window_state(&p.window_state);
+                ws.raw_window = None;
+                ws.redraw_pending = false;
+            }
+            ensure_suspended(app, window_target, state);
+        },
+        oha::Event::WindowResize { size, .. } => {
+            trace!("OHOS window resized: {}x{}", size.width, size.height);
+            {
+                let mut ws = lock_window_state(&p.window_state);
+                ws.size = PhysicalSize::new(size.width.max(0) as u32, size.height.max(0) as u32);
+            }
+            deliver_resized(app, window_target, p, state);
+        },
+        oha::Event::WindowRedraw(_) => {
+            // `WindowRedraw` arrives on every vsync while the frame callbacks
+            // deliver continuously; only turn it into `RedrawRequested` when
+            // the user asked for one and the window can actually be drawn to.
+            let (pending, deliverable) = {
+                let ws = lock_window_state(&p.window_state);
+                (
+                    ws.redraw_pending,
+                    ws.window_created && ws.raw_window.is_some() && state.resumed,
+                )
+            };
+            if pending && deliverable {
+                lock_window_state(&p.window_state).redraw_pending = false;
+                dispatch_event(
+                    app,
+                    window_target,
+                    event::Event::WindowEvent {
+                        window_id: window::WindowId(WindowId),
+                        event: event::WindowEvent::RedrawRequested,
+                    },
+                );
+            }
+        },
+        oha::Event::Resume(_) => ensure_resumed(app, window_target, state),
+        oha::Event::Pause => ensure_suspended(app, window_target, state),
+        oha::Event::GainedFocus => {
+            dispatch_focused(app, window_target, p, state, true)
+        },
+        oha::Event::WindowFocusChanged { focused, .. } => {
+            dispatch_focused(app, window_target, p, state, focused)
+        },
+        oha::Event::LostFocus => dispatch_focused(app, window_target, p, state, false),
         oha::Event::LowMemory => {
             dispatch_event(app, window_target, event::Event::MemoryWarning)
-        },
-        oha::Event::Resume(_) => {
-            if !state.resumed {
-                state.resumed = true;
-                dispatch_event(app, window_target, event::Event::Resumed);
-            }
         },
         oha::Event::Destroy => {
             state.destroyed = true;
@@ -268,7 +433,7 @@ fn single_iteration<T: 'static>(
         // drained below.
         oha::Event::UserEvent => {},
         other => {
-            trace!("OHOS: {:?} deferred to M2.3+", other.as_str());
+            trace!("OHOS: {:?} deferred to M2.4+", other.as_str());
         },
     }
 
@@ -310,6 +475,7 @@ impl<T: 'static> EventLoopProxy<T> {
 
 pub struct ActiveEventLoop {
     openharmony_app: oha::OpenHarmonyApp,
+    window_state: SharedWindowState,
     control_flow: Cell<ControlFlow>,
     exit: Cell<bool>,
 }
@@ -421,16 +587,24 @@ impl DeviceId {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PlatformSpecificWindowAttributes;
 
-pub(crate) struct Window;
+pub(crate) struct Window {
+    window_state: SharedWindowState,
+    waker: oha::OpenHarmonyWaker,
+}
 
 impl Window {
     pub(crate) fn new(
-        _el: &ActiveEventLoop,
+        el: &ActiveEventLoop,
         _window_attrs: window::WindowAttributes,
     ) -> Result<Self, error::OsError> {
-        // M2.3: create the window state bound to the ability's main window
-        // (native surface, scale factor, redraw bookkeeping).
-        todo!("M2.3: ohos window creation")
+        {
+            let mut ws = lock_window_state(&el.window_state);
+            ws.window_created = true;
+        }
+        Ok(Window {
+            window_state: Arc::clone(&el.window_state),
+            waker: el.openharmony_app.create_waker(),
+        })
     }
 
     pub(crate) fn maybe_queue_on_main(&self, f: impl FnOnce(&Self) + Send + 'static) {
@@ -460,12 +634,15 @@ impl Window {
     }
 
     pub fn scale_factor(&self) -> f64 {
-        1.0
+        lock_window_state(&self.window_state).scale_factor
     }
 
     pub fn request_redraw(&self) {
-        // M2.3: route through the ability window's frame callback.
-        todo!("M2.3: ohos redraw request")
+        lock_window_state(&self.window_state).redraw_pending = true;
+        // The ability delivers `WindowRedraw` every vsync while frame
+        // callbacks deliver continuously; the wake is a belt-and-braces nudge
+        // for modes where the frame callback only runs when scheduled.
+        self.waker.wake();
     }
 
     pub fn pre_present_notify(&self) {}
@@ -481,15 +658,17 @@ impl Window {
     pub fn set_outer_position(&self, _position: Position) {}
 
     pub fn inner_size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(0, 0)
+        lock_window_state(&self.window_state).size
     }
 
     pub fn request_inner_size(&self, _size: Size) -> Option<PhysicalSize<u32>> {
+        // The XComponent surface size is Ability-managed; report the actual
+        // size back so callers converge on reality.
         Some(self.inner_size())
     }
 
     pub fn outer_size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(0, 0)
+        self.inner_size()
     }
 
     pub fn set_min_inner_size(&self, _: Option<Size>) {}
@@ -602,7 +781,21 @@ impl Window {
     #[cfg(feature = "rwh_06")]
     #[allow(deprecated)]
     pub fn raw_window_handle_rwh_06(&self) -> Result<rwh_06::RawWindowHandle, rwh_06::HandleError> {
-        todo!("M2.3: ohos native window handle")
+        let raw = lock_window_state(&self.window_state)
+            .raw_window
+            .map(|raw_window| raw_window.raw())
+            .filter(|raw| !raw.is_null());
+        // SAFETY: the `RawWindow` we tracked is live between `SurfaceCreate`
+        // and `SurfaceDestroy`, which is exactly the window this handle
+        // describes. The pointer stays valid for as long as the handle is
+        // handed out because the ability keeps the surface alive until
+        // `SurfaceDestroy` clears it from the shared state first.
+        raw.map(|raw| {
+            rwh_06::RawWindowHandle::OhosNdk(rwh_06::OhosNdkWindowHandle::new(
+                NonNull::new(raw).expect("raw native window must be non-null"),
+            ))
+        })
+        .ok_or(rwh_06::HandleError::Unavailable)
     }
 
     #[cfg(feature = "rwh_06")]
