@@ -11,8 +11,8 @@ use std::time::Instant;
 use openharmony_ability as oha;
 use oha::arkui::arkui_input_binding::{UIInputAction, UIInputToolType};
 use oha::xcomponent::{
-    Action, KeyEventData, Keycode, MouseAction, MouseButton as OhosMouseButton, MouseEventData,
-    TouchEvent as OhosTouchEvent, TouchEventData,
+    Action, KeyCode as Keycode, KeyEventData, MouseAction, MouseButton as OhosMouseButton,
+    MouseEventData, TouchEvent as OhosTouchEvent, TouchEventData,
 };
 
 use tracing::{trace, warn};
