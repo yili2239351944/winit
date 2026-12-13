@@ -14,6 +14,7 @@ use oha::xcomponent::{
     Action, KeyCode as Keycode, KeyEventData, MouseAction, MouseButton as OhosMouseButton,
     MouseEventData, TouchEvent as OhosTouchEvent, TouchEventData,
 };
+use oha::{KeyboardEventData, KeyboardInputDelivery};
 
 use tracing::{trace, warn};
 
@@ -152,6 +153,16 @@ impl<T: 'static> EventLoop<T> {
         } = self;
         let mut app = app;
         let mut state = IterationState::default();
+
+        // Prefer the richer ArkUI keyboard stream, which carries the system
+        // Unicode character and authoritative lock state per transition. This
+        // must be selected before the render starts; on failure (e.g. a
+        // runtime below API 14) the backend falls back to raw XComponent keys.
+        if let Err(error) =
+            openharmony_app.set_keyboard_input_delivery(KeyboardInputDelivery::ArkUi)
+        {
+            warn!("Failed to enable ArkUI keyboard delivery (falling back to raw XComponent): {error}");
+        }
 
         openharmony_app.run_loop(move |main_event: oha::Event<'_>| {
             // Keep the event loop's own sender alive for as long as the loop
@@ -522,7 +533,7 @@ fn handle_input_event<T: 'static>(
             handle_ime_event(window_target, app, &mut state.input, ime_event);
         },
         oha::InputEvent::ArkUi(arkui_event) => {
-            handle_arkui_input_event(window_target, app, arkui_event);
+            handle_arkui_input_event(window_target, app, &mut state.input, arkui_event);
         },
     }
 }
@@ -748,24 +759,35 @@ fn handle_mouse_event<T: 'static>(
     }
 }
 
-/// Track held keys and flip lock state on lock-key press edges.
-fn sync_key_state(input: &mut InputState, keycode: Keycode, state: event::ElementState) {
+/// Track a key transition in the held-key set (auto-repeat edge detection)
+/// without touching lock state.
+fn track_pressed_key(input: &mut InputState, keycode: Keycode, state: event::ElementState) {
     match state {
         event::ElementState::Pressed => {
-            let held = input.pressed_keys.contains(&keycode);
-            if !held {
+            if !input.pressed_keys.contains(&keycode) {
                 input.pressed_keys.push(keycode);
-            }
-            if !held && keycode == Keycode::CapsLock {
-                input.caps_lock = !input.caps_lock;
-            }
-            if !held && keycode == Keycode::NumLock {
-                input.num_lock = !input.num_lock;
             }
         },
         event::ElementState::Released => {
             input.pressed_keys.retain(|code| *code != keycode);
         },
+    }
+}
+
+/// Track held keys and flip lock state on lock-key press edges. Used by the raw
+/// XComponent stream, which carries no system lock state; the ArkUI stream
+/// adopts the reported state instead and only calls [`track_pressed_key`].
+fn sync_key_state(input: &mut InputState, keycode: Keycode, state: event::ElementState) {
+    let pressed = state.is_pressed();
+    let held = pressed && input.pressed_keys.contains(&keycode);
+    track_pressed_key(input, keycode, state);
+    if pressed && !held {
+        if keycode == Keycode::CapsLock {
+            input.caps_lock = !input.caps_lock;
+        }
+        if keycode == Keycode::NumLock {
+            input.num_lock = !input.num_lock;
+        }
     }
 }
 
@@ -846,6 +868,7 @@ fn emit_key_event<T: 'static>(
     state: event::ElementState,
     device_id: event::DeviceId,
     is_synthetic: bool,
+    unicode: Option<char>,
 ) {
     let modifiers_before = input.modifiers;
     update_modifiers(input, keycode, state);
@@ -859,12 +882,12 @@ fn emit_key_event<T: 'static>(
 
     let logical_key = keycodes::resolve_logical_key(
         keycode,
-        None,
+        unicode,
         input.modifiers.shift_key(),
         input.caps_lock,
         input.num_lock,
     );
-    let text = keycodes::resolve_key_text(&logical_key, state, input.modifiers, None);
+    let text = keycodes::resolve_key_text(&logical_key, state, input.modifiers, unicode);
     dispatch_window_event(
         window_target,
         app,
@@ -901,6 +924,7 @@ fn emit_synthetic_key<T: 'static>(
             state,
             event::DeviceId(DeviceId::dummy()),
             true,
+            None,
         );
     }
 }
@@ -929,6 +953,7 @@ fn handle_key_event<T: 'static>(
         state,
         event::DeviceId(DeviceId(key.device_id as i32)),
         false,
+        None,
     );
 }
 
@@ -1107,16 +1132,21 @@ fn handle_axis_event<T: 'static>(
     );
 }
 
-/// Handle ArkUI stream input. RawXComponent delivery covers pointer and key
-/// input, so only the axis (wheel/touchpad scroll) stream is translated.
+/// Handle ArkUI stream input. Pointer/gesture events duplicate the raw
+/// XComponent stream, so only the axis (wheel/touchpad scroll) and the
+/// richer ArkUI keyboard stream (Unicode + lock state) are translated.
 fn handle_arkui_input_event<T: 'static>(
     window_target: &event_loop::ActiveEventLoop,
     app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
     event: oha::ArkUiInputEvent,
 ) {
     match event {
         oha::ArkUiInputEvent::Axis(axis) => {
             handle_axis_event(window_target, app, &axis);
+        },
+        oha::ArkUiInputEvent::Key(key) => {
+            handle_arkui_key_event(window_target, app, input, &key);
         },
         // Focus is already covered by the ability's GainedFocus/LostFocus
         // lifecycle; pointer/gesture events duplicate the raw stream.
@@ -1124,6 +1154,64 @@ fn handle_arkui_input_event<T: 'static>(
             trace!("OHOS: ignoring ArkUI input metadata: {other:?}");
         },
     }
+}
+
+/// Translate an ArkUI keyboard transition (Unicode + authoritative lock state)
+/// into a winit `KeyboardInput`.
+///
+/// This is the preferred stream when `KeyboardInputDelivery::ArkUi` is active:
+/// it carries the system-translated character and the reported CapsLock/NumLock
+/// state, which the raw XComponent stream lacks. The same physical key is never
+/// delivered through both streams, but the raw path is kept as a fallback for
+/// runtimes that reject ArkUI delivery (API < 14).
+fn handle_arkui_key_event<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    key: &KeyboardEventData,
+) {
+    let state = match key.action {
+        Action::Down => event::ElementState::Pressed,
+        Action::Up => event::ElementState::Released,
+        Action::Unknown => {
+            trace!("Ignoring an OHOS ArkUI key event with unknown action");
+            return;
+        },
+    };
+
+    // The system reports the authoritative lock state (API 19+); adopt it so
+    // `resolve_logical_key` reflects CapsLock/NumLock even when it changed
+    // outside this process (e.g. a hardware toggle or system shortcut).
+    if let Some(caps_lock) = key.caps_lock {
+        input.caps_lock = caps_lock;
+    }
+    if let Some(num_lock) = key.num_lock {
+        input.num_lock = num_lock;
+    }
+
+    // Track the held-key set without toggling lock state: the system-reported
+    // `caps_lock`/`num_lock` above is authoritative, so the lock-key edge
+    // detection used by the raw stream would double-toggle it.
+    track_pressed_key(input, key.code, state);
+
+    // The IME consumed this transition; update state but do not dispatch a
+    // shortcut or insert hardware text for it.
+    if key.ime_consumed {
+        trace!("OHOS: ArkUI key {:?} consumed by the IME", key.code);
+        return;
+    }
+
+    let unicode = char::from_u32(key.unicode);
+    emit_key_event(
+        window_target,
+        app,
+        input,
+        key.code,
+        state,
+        event::DeviceId(DeviceId(key.device_id as i32)),
+        false,
+        unicode,
+    );
 }
 
 /// Normalize an OHOS touch force reading into `[0, 1]`.
