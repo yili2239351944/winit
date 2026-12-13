@@ -1262,7 +1262,7 @@ impl ActiveEventLoop {
         &self.openharmony_app
     }
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        Some(MonitorHandle)
+        primary_monitor_handle()
     }
 
     pub fn create_custom_cursor(&self, source: CustomCursorSource) -> CustomCursor {
@@ -1271,9 +1271,7 @@ impl ActiveEventLoop {
     }
 
     pub fn available_monitors(&self) -> VecDeque<MonitorHandle> {
-        let mut v = VecDeque::with_capacity(1);
-        v.push_back(MonitorHandle);
-        v
+        available_monitor_handles()
     }
 
     #[inline]
@@ -1396,17 +1394,16 @@ impl Window {
     }
 
     pub fn primary_monitor(&self) -> Option<MonitorHandle> {
-        Some(MonitorHandle)
+        primary_monitor_handle()
     }
 
     pub fn available_monitors(&self) -> VecDeque<MonitorHandle> {
-        let mut v = VecDeque::with_capacity(1);
-        v.push_back(MonitorHandle);
-        v
+        available_monitor_handles()
     }
 
     pub fn current_monitor(&self) -> Option<MonitorHandle> {
-        Some(MonitorHandle)
+        // A single XComponent window lives on the primary display.
+        primary_monitor_handle()
     }
 
     pub fn scale_factor(&self) -> f64 {
@@ -1617,16 +1614,33 @@ impl Display for OsError {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct MonitorHandle;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MonitorHandle {
+    display_id: u32,
+}
 
 impl MonitorHandle {
+    pub(crate) fn new(display_id: u32) -> Self {
+        Self { display_id }
+    }
+
+    /// Query the live display metadata for this handle; `None` when the
+    /// display manager reports no display with this id (e.g. a disconnected
+    /// external screen).
+    fn info(&self) -> Option<oha::display::DisplayInfo> {
+        oha::display::display_by_id(self.display_id).ok()
+    }
+
     pub fn name(&self) -> Option<String> {
-        Some("OpenHarmony Display".to_owned())
+        self.info()
+            .map(|info| info.name)
+            .or_else(|| Some("OpenHarmony Display".to_owned()))
     }
 
     pub fn size(&self) -> PhysicalSize<u32> {
-        PhysicalSize::new(0, 0)
+        self.info()
+            .map(|info| PhysicalSize::new(info.width.max(0) as u32, info.height.max(0) as u32))
+            .unwrap_or_else(|| PhysicalSize::new(0, 0))
     }
 
     pub fn position(&self) -> PhysicalPosition<i32> {
@@ -1634,11 +1648,25 @@ impl MonitorHandle {
     }
 
     pub fn scale_factor(&self) -> f64 {
-        1.0
+        self.info()
+            .map(|info| {
+                // `density_pixels` is the px-per-vp ratio, i.e. the scale
+                // factor; fall back to the logical DPI ratio (160 dpi = 1.0).
+                if info.density_pixels > 0.0 {
+                    info.density_pixels as f64
+                } else if info.density_dpi > 0.0 {
+                    (info.density_dpi / 160.0) as f64
+                } else {
+                    1.0
+                }
+            })
+            .unwrap_or(1.0)
     }
 
     pub fn refresh_rate_millihertz(&self) -> Option<u32> {
-        None
+        // The display manager reports whole Hz; winit wants millihertz.
+        self.info()
+            .map(|info| info.refresh_rate.saturating_mul(1000))
     }
 
     pub fn video_modes(&self) -> impl Iterator<Item = VideoModeHandle> {
@@ -1646,10 +1674,40 @@ impl MonitorHandle {
         std::iter::once(VideoModeHandle {
             size,
             bit_depth: 32,
-            refresh_rate_millihertz: 60000,
+            refresh_rate_millihertz: self.refresh_rate_millihertz().unwrap_or(60000),
             monitor: *self,
         })
     }
+}
+
+/// The system's primary (default) display, if the display manager answers.
+fn primary_monitor_handle() -> Option<MonitorHandle> {
+    oha::display::primary_display()
+        .ok()
+        .map(|info| MonitorHandle::new(info.id))
+}
+
+/// Every connected display, preferring live metadata; falls back to the
+/// primary display when enumeration fails so consumers always see one
+/// monitor.
+fn available_monitor_handles() -> VecDeque<MonitorHandle> {
+    let mut monitors = VecDeque::new();
+    match oha::display::all_displays() {
+        Ok(displays) => {
+            for display in displays {
+                if display.is_alive {
+                    monitors.push_back(MonitorHandle::new(display.id));
+                }
+            }
+        },
+        Err(error) => warn!("Failed to enumerate OHOS displays: {error}"),
+    }
+    if monitors.is_empty() {
+        if let Some(primary) = primary_monitor_handle() {
+            monitors.push_back(primary);
+        }
+    }
+    monitors
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
