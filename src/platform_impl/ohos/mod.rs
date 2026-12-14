@@ -534,7 +534,7 @@ fn handle_input_event<T: 'static>(
             handle_ime_event(window_target, app, &mut state.input, ime_event);
         },
         oha::InputEvent::ArkUi(arkui_event) => {
-            handle_arkui_input_event(window_target, app, &mut state.input, arkui_event);
+            handle_arkui_input_event(window_target, app, p, &mut state.input, arkui_event);
         },
     }
 }
@@ -1152,18 +1152,75 @@ fn handle_axis_event<T: 'static>(
     );
 }
 
+/// Translate a touchpad-driven ArkUI pan gesture into `MouseWheel`.
+///
+/// On 2-in-1 form factors the touchpad's two-finger scroll never reaches the
+/// XComponent axis callback; ArkUI surfaces it only as a pan gesture whose
+/// pointer tool is `Touchpad`. Finger pans keep flowing through the raw touch
+/// stream, so only the touchpad tool is translated here.
+fn handle_pan_gesture<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    p: &ActiveEventLoop,
+    event: &oha::PanGestureEvent,
+) {
+    if event.pointer.tool_type != UIInputToolType::Touchpad {
+        return;
+    }
+    let scale = lock_window_state(&p.window_state).scale_factor;
+    info!(
+        "OHOS pan: phase={:?} d=({:.1},{:.1}) off=({:.1},{:.1}) v=({:.1},{:.1}) @ scale {:.2}",
+        event.phase,
+        event.delta_x,
+        event.delta_y,
+        event.offset_x,
+        event.offset_y,
+        event.velocity_x,
+        event.velocity_y,
+        scale
+    );
+    let phase = match event.phase {
+        oha::GesturePhase::Start | oha::GesturePhase::Update => event::TouchPhase::Moved,
+        oha::GesturePhase::End => event::TouchPhase::Ended,
+        oha::GesturePhase::Cancel => event::TouchPhase::Cancelled,
+    };
+    // Pan offsets track the fingers in vp, the opposite of winit's wheel
+    // convention; flip the sign and scale vp to physical pixels.
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::MouseWheel {
+            device_id: event::DeviceId(DeviceId(0)),
+            delta: event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                -event.delta_x as f64 * scale,
+                -event.delta_y as f64 * scale,
+            )),
+            phase,
+        },
+    );
+}
+
 /// Handle ArkUI stream input. Pointer/gesture events duplicate the raw
 /// XComponent stream, so only the axis (wheel/touchpad scroll) and the
 /// richer ArkUI keyboard stream (Unicode + lock state) are translated.
 fn handle_arkui_input_event<T: 'static>(
     window_target: &event_loop::ActiveEventLoop,
     app: &mut dyn ApplicationHandler<T>,
+    p: &ActiveEventLoop,
     input: &mut InputState,
     event: oha::ArkUiInputEvent,
 ) {
     match event {
         oha::ArkUiInputEvent::Axis(axis) => {
             handle_axis_event(window_target, app, &axis);
+        },
+        oha::ArkUiInputEvent::Gesture(gesture) => match gesture {
+            oha::GestureEvent::Pan(pan) => {
+                handle_pan_gesture(window_target, app, p, &pan);
+            },
+            other => {
+                trace!("OHOS: ignoring an ArkUI gesture: {other:?}");
+            },
         },
         oha::ArkUiInputEvent::Key(key) => {
             handle_arkui_key_event(window_target, app, input, &key);
