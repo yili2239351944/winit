@@ -16,7 +16,7 @@ use oha::xcomponent::{
 };
 use oha::{KeyboardEventData, KeyboardInputDelivery};
 
-use tracing::{trace, warn};
+use tracing::{info, trace, warn};
 
 use crate::application::ApplicationHandler;
 use crate::cursor::Cursor;
@@ -391,10 +391,11 @@ fn single_iteration<T: 'static>(
             let raw_window = p.openharmony_app.native_window();
             let rect = p.openharmony_app.content_rect();
             let scale = p.openharmony_app.scale();
-            trace!(
-                "OHOS surface created: {:?}x{:?} @ scale {scale}",
+            info!(
+                "OHOS surface created: {:?}x{:?} @ scale {scale} (raw_window={:?})",
                 rect.width,
-                rect.height
+                rect.height,
+                raw_window.is_some()
             );
             {
                 let mut ws = lock_window_state(&p.window_state);
@@ -421,7 +422,7 @@ fn single_iteration<T: 'static>(
             ensure_suspended(app, window_target, state);
         },
         oha::Event::WindowResize { size, .. } => {
-            trace!("OHOS window resized: {}x{}", size.width, size.height);
+            info!("OHOS window resized: {}x{}", size.width, size.height);
             {
                 let mut ws = lock_window_state(&p.window_state);
                 ws.size = PhysicalSize::new(size.width.max(0) as u32, size.height.max(0) as u32);
@@ -580,6 +581,9 @@ fn emit_touch_point<T: 'static>(
         OhosTouchEvent::Cancel => event::TouchPhase::Cancelled,
         OhosTouchEvent::Unknown => return,
     };
+    info!(
+        "OHOS touch: action={action:?} finger={finger_id} ({x:.1},{y:.1}) force={raw_force:.3} dev={raw_device_id}"
+    );
     dispatch_window_event(
         window_target,
         app,
@@ -698,6 +702,7 @@ fn handle_hover_event<T: 'static>(
     input: &mut InputState,
     hovered: bool,
 ) {
+    info!("OHOS hover: {hovered}");
     let device_id = event::DeviceId(DeviceId(0));
     if hovered {
         ensure_mouse_entered(window_target, app, input, device_id);
@@ -720,6 +725,10 @@ fn handle_mouse_event<T: 'static>(
 ) {
     let device_id = event::DeviceId(DeviceId(0));
     let position = PhysicalPosition::new(f64::from(mouse_event.x), f64::from(mouse_event.y));
+    info!(
+        "OHOS mouse: {:?} ({:.1},{:.1}) btn={:?}",
+        mouse_event.action, mouse_event.x, mouse_event.y, mouse_event.button
+    );
 
     if matches!(
         mouse_event.action,
@@ -1098,6 +1107,17 @@ fn handle_axis_event<T: 'static>(
     event: &oha::AxisEventData,
 ) {
     let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
+    info!(
+        "OHOS axis: tool={:?} action={:?} ({:.1},{:.1}) dx={:.2} dy={:.2} step={} src={:?}",
+        event.pointer.tool_type,
+        event.pointer.action,
+        event.pointer.x,
+        event.pointer.y,
+        event.delta_x,
+        event.delta_y,
+        event.scroll_step,
+        event.pointer.source_type
+    );
     // A wheel notch arrives as a complete Down/Move/Up sequence in one
     // frame. It is a discrete scroll, not a touchpad gesture, so only the
     // Move segment carries the notch.
