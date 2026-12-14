@@ -1184,16 +1184,17 @@ fn handle_pan_gesture<T: 'static>(
         oha::GesturePhase::End => event::TouchPhase::Ended,
         oha::GesturePhase::Cancel => event::TouchPhase::Cancelled,
     };
-    // Pan offsets track the fingers in vp, the opposite of winit's wheel
-    // convention; flip the sign and scale vp to physical pixels.
+    // Pan offsets track the fingers in vp; scale vp to physical pixels and
+    // keep the finger direction, which matches the OHOS system scroll
+    // convention (content follows the fingers).
     dispatch_window_event(
         window_target,
         app,
         event::WindowEvent::MouseWheel {
             device_id: event::DeviceId(DeviceId(0)),
             delta: event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
-                -event.delta_x as f64 * scale,
-                -event.delta_y as f64 * scale,
+                event.delta_x as f64 * scale,
+                event.delta_y as f64 * scale,
             )),
             phase,
         },
