@@ -226,6 +226,8 @@ struct InputState {
     ralt: bool,
     lmeta: bool,
     rmeta: bool,
+    /// A mouse or touchpad button is held: a pointer drag is in progress.
+    mouse_button_down: bool,
 }
 
 /// Surface state shared between the ability callbacks and the winit
@@ -747,6 +749,7 @@ fn handle_mouse_event<T: 'static>(
         },
         MouseAction::Press | MouseAction::Release => {
             let pressed = mouse_event.action == MouseAction::Press;
+            input.mouse_button_down = pressed;
             dispatch_window_event(
                 window_target,
                 app,
@@ -1162,9 +1165,17 @@ fn handle_pan_gesture<T: 'static>(
     window_target: &event_loop::ActiveEventLoop,
     app: &mut dyn ApplicationHandler<T>,
     p: &ActiveEventLoop,
+    input: &InputState,
     event: &oha::PanGestureEvent,
 ) {
     if event.pointer.tool_type != UIInputToolType::Touchpad {
+        return;
+    }
+    // A held button is a drag (a text selection, a moved item): the pointer belongs to the
+    // app, and translating the pan would scroll the content out from under the drag. A
+    // touchpad scroll is two fingers on the surface and holds no button, so it still
+    // arrives as a pan here.
+    if input.mouse_button_down {
         return;
     }
     let scale = lock_window_state(&p.window_state).scale_factor;
@@ -1217,7 +1228,7 @@ fn handle_arkui_input_event<T: 'static>(
         },
         oha::ArkUiInputEvent::Gesture(gesture) => match gesture {
             oha::GestureEvent::Pan(pan) => {
-                handle_pan_gesture(window_target, app, p, &pan);
+                handle_pan_gesture(window_target, app, p, input, &pan);
             },
             other => {
                 trace!("OHOS: ignoring an ArkUI gesture: {other:?}");
