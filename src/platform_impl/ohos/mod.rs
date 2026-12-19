@@ -424,10 +424,21 @@ fn single_iteration<T: 'static>(
             ensure_suspended(app, window_target, state);
         },
         oha::Event::WindowResize { size, .. } => {
-            info!("OHOS window resized: {}x{}", size.width, size.height);
+            // windowSizeChange reports the window's size, decorations included; the
+            // surface is the XComponent's content rect, which oha keeps fresh on every
+            // change. Sizing the app by the window would make its viewport taller than
+            // the surface by the title bar, stretching every frame and lifting every
+            // input coordinate off its widget — the content size is the surface size.
+            let rect = p.openharmony_app.content_rect();
+            let (width, height) = if rect.width > 0 && rect.height > 0 {
+                (rect.width, rect.height)
+            } else {
+                (size.width, size.height)
+            };
+            info!("OHOS window resized: {}x{} (content {width}x{height})", size.width, size.height);
             {
                 let mut ws = lock_window_state(&p.window_state);
-                ws.size = PhysicalSize::new(size.width.max(0) as u32, size.height.max(0) as u32);
+                ws.size = PhysicalSize::new(width.max(0) as u32, height.max(0) as u32);
             }
             deliver_resized(app, window_target, p, state);
         },
