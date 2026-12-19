@@ -1608,7 +1608,16 @@ impl Window {
 
     pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {}
 
-    pub fn set_ime_allowed(&self, _allowed: bool) {}
+    pub fn set_ime_allowed(&self, allowed: bool) {
+        // A text field took (or lost) focus: attach the native editor and show the
+        // system keyboard through it, or hide the keyboard without detaching. The
+        // IME controller lives on the ability, reachable through the global slot.
+        let app = OPENHARMONY_APP.lock().ok().and_then(|slot| slot.clone());
+        let Some(app) = app else { return };
+        if let Err(error) = app.set_ime_enabled(0, allowed) {
+            info!("OHOS IME: {error}");
+        }
+    }
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
