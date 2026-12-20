@@ -1217,7 +1217,7 @@ fn handle_pinch_gesture<T: 'static>(
         app,
         event::WindowEvent::PinchGesture {
             device_id: event::DeviceId(DeviceId(0)),
-            delta: delta as f32,
+            delta,
             phase,
         },
     );
