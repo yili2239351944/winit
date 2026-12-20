@@ -1170,7 +1170,7 @@ fn handle_axis_event<T: 'static>(
     );
 }
 
-/// Translate the touchpad's two-finger pinch into winit's `TouchpadMagnify`.
+/// Translate the touchpad's two-finger pinch into winit's `PinchGesture`.
 ///
 /// ArkUI reports a cumulative scale; winit's delta is the logarithm of the factor since
 /// the previous event (egui applies `exp(delta)`). A touch screen's pinch is the raw
@@ -1215,7 +1215,7 @@ fn handle_pinch_gesture<T: 'static>(
     dispatch_window_event(
         window_target,
         app,
-        event::WindowEvent::TouchpadMagnify {
+        event::WindowEvent::PinchGesture {
             device_id: event::DeviceId(DeviceId(0)),
             delta: delta as f32,
             phase,
