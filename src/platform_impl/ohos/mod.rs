@@ -228,10 +228,6 @@ struct InputState {
     rmeta: bool,
     /// A mouse or touchpad button is held: a pointer drag is in progress.
     mouse_button_down: bool,
-    /// A touchpad pinch is in progress: its fingers are the zoom's, not a scroll's.
-    pinch_active: bool,
-    /// The last pinch scale, for the per-event ratio (ArkUI reports a cumulative scale).
-    pinch_last_scale: f32,
 }
 
 /// Surface state shared between the ability callbacks and the winit
@@ -1170,59 +1166,6 @@ fn handle_axis_event<T: 'static>(
     );
 }
 
-/// Translate the touchpad's two-finger pinch into winit's `PinchGesture`.
-///
-/// ArkUI reports a cumulative scale; winit's delta is the logarithm of the factor since
-/// the previous event (egui applies `exp(delta)`). A touch screen's pinch is the raw
-/// multi-touch stream's; only the touchpad tool is translated here.
-fn handle_pinch_gesture<T: 'static>(
-    window_target: &event_loop::ActiveEventLoop,
-    app: &mut dyn ApplicationHandler<T>,
-    input: &mut InputState,
-    event: &oha::PinchGestureEvent,
-) {
-    if event.pointer.tool_type != UIInputToolType::Touchpad {
-        return;
-    }
-    let phase = match event.phase {
-        oha::GesturePhase::Start => event::TouchPhase::Started,
-        oha::GesturePhase::Update => event::TouchPhase::Moved,
-        oha::GesturePhase::End => event::TouchPhase::Ended,
-        oha::GesturePhase::Cancel => event::TouchPhase::Cancelled,
-    };
-    let scale = if event.scale > 0.0 { event.scale } else { 1.0 };
-    let delta = match event.phase {
-        oha::GesturePhase::Start => {
-            input.pinch_active = true;
-            input.pinch_last_scale = scale;
-            0.0
-        }
-        oha::GesturePhase::Update => {
-            let previous = if input.pinch_last_scale > 0.0 { input.pinch_last_scale } else { 1.0 };
-            input.pinch_last_scale = scale;
-            f64::from((scale / previous).ln())
-        }
-        _ => {
-            input.pinch_active = false;
-            input.pinch_last_scale = 1.0;
-            0.0
-        }
-    };
-    info!(
-        "OHOS pinch: phase={:?} scale={scale:.3} delta={delta:.4}",
-        event.phase
-    );
-    dispatch_window_event(
-        window_target,
-        app,
-        event::WindowEvent::PinchGesture {
-            device_id: event::DeviceId(DeviceId(0)),
-            delta,
-            phase,
-        },
-    );
-}
-
 /// Translate a touchpad-driven ArkUI pan gesture into `MouseWheel`.
 ///
 /// On 2-in-1 form factors the touchpad's two-finger scroll never reaches the
@@ -1237,10 +1180,6 @@ fn handle_pan_gesture<T: 'static>(
     event: &oha::PanGestureEvent,
 ) {
     if event.pointer.tool_type != UIInputToolType::Touchpad {
-        return;
-    }
-    // A pinch in progress owns its two fingers; panning with them must not scroll.
-    if input.pinch_active {
         return;
     }
     // A held button is a drag (a text selection, a moved item): the pointer belongs to the
@@ -1301,9 +1240,6 @@ fn handle_arkui_input_event<T: 'static>(
         oha::ArkUiInputEvent::Gesture(gesture) => match gesture {
             oha::GestureEvent::Pan(pan) => {
                 handle_pan_gesture(window_target, app, p, input, &pan);
-            },
-            oha::GestureEvent::Pinch(pinch) => {
-                handle_pinch_gesture(window_target, app, input, &pinch);
             },
             other => {
                 trace!("OHOS: ignoring an ArkUI gesture: {other:?}");
@@ -1672,16 +1608,7 @@ impl Window {
 
     pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {}
 
-    pub fn set_ime_allowed(&self, allowed: bool) {
-        // A text field took (or lost) focus: attach the native editor and show the
-        // system keyboard through it, or hide the keyboard without detaching. The
-        // IME controller lives on the ability, reachable through the global slot.
-        let app = OPENHARMONY_APP.lock().ok().and_then(|slot| slot.clone());
-        let Some(app) = app else { return };
-        if let Err(error) = app.set_ime_enabled(0, allowed) {
-            info!("OHOS IME: {error}");
-        }
-    }
+    pub fn set_ime_allowed(&self, _allowed: bool) {}
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
