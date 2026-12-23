@@ -418,6 +418,22 @@ fn single_iteration<T: 'static>(
             ensure_resumed(app, window_target, state);
             deliver_resized(app, window_target, p, state);
         },
+        oha::Event::ConfigChanged(config) => {
+            // The system colour mode changed: tell the app so a System theme
+            // preference follows it (egui-winit maps ThemeChanged to the viewport's
+            // system theme).
+            let theme = match config.color_mode {
+                oha::ColorMode::Dark => Some(event::Theme::Dark),
+                oha::ColorMode::Light => Some(event::Theme::Light),
+                _ => None,
+            };
+            if let Some(theme) = theme {
+                if lock_window_state(&p.window_state).window_created {
+                    info!("OHOS theme changed: {theme:?}");
+                    dispatch_window_event(app, window_target, event::WindowEvent::ThemeChanged(theme));
+                }
+            }
+        },
         oha::Event::SurfaceDestroy | oha::Event::WindowDestroy => {
             trace!("OHOS surface destroyed");
             {
@@ -1475,7 +1491,14 @@ impl ActiveEventLoop {
 
     #[inline]
     pub fn system_theme(&self) -> Option<Theme> {
-        None
+        // The ability's configuration carries the system colour mode; a 2-in-1
+        // desktop's dark mode preference lives there (0 dark, 1 light).
+        let app = OPENHARMONY_APP.lock().ok().and_then(|slot| slot.clone())?;
+        match app.config().color_mode {
+            oha::ColorMode::Dark => Some(Theme::Dark),
+            oha::ColorMode::Light => Some(Theme::Light),
+            _ => None,
+        }
     }
 
     #[cfg(feature = "rwh_06")]
