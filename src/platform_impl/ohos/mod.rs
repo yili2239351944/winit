@@ -1122,8 +1122,16 @@ fn touch_phase_from_arkui(action: UIInputAction) -> event::TouchPhase {
 fn handle_axis_event<T: 'static>(
     window_target: &event_loop::ActiveEventLoop,
     app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
     event: &oha::AxisEventData,
 ) {
+    // The official pinch reading: a two-finger touchpad pinch arrives as an axis
+    // carrying the cumulative scale — it zooms and never scrolls.
+    if let Some(scale) = event.pinch_scale {
+        emit_pinch(window_target, app, input, scale);
+        return;
+    }
+    end_pinch(window_target, app, input);
     let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
     info!(
         "OHOS axis: tool={:?} action={:?} ({:.1},{:.1}) dx={:.2} dy={:.2} step={} src={:?}",
@@ -1223,6 +1231,83 @@ fn handle_pinch_gesture<T: 'static>(
     );
 }
 
+/// Emit one pinch step: from the cumulative scale to winit's logarithmic delta,
+/// starting the gesture on the first sample and ending it when the scale stream
+/// stops. A pinch in progress suppresses pan scrolling.
+fn emit_pinch<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    scale: f64,
+) {
+    if !(scale.is_finite() && scale > 0.0) {
+        return;
+    }
+    let phase = if input.pinch_active {
+        event::TouchPhase::Moved
+    } else {
+        input.pinch_active = true;
+        input.pinch_last_scale = scale;
+        event::TouchPhase::Started
+    };
+    let previous = if input.pinch_last_scale > 0.0 { input.pinch_last_scale } else { 1.0 };
+    let delta = if phase == event::TouchPhase::Started {
+        0.0
+    } else {
+        (scale / previous).ln()
+    };
+    input.pinch_last_scale = scale;
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::PinchGesture {
+            device_id: event::DeviceId(DeviceId(0)),
+            delta,
+            phase,
+        },
+    );
+}
+
+/// Close a pinch that is in progress (a non-pinch axis sample or a gesture end).
+fn end_pinch<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+) {
+    if !input.pinch_active {
+        return;
+    }
+    input.pinch_active = false;
+    input.pinch_last_scale = 1.0;
+    dispatch_window_event(
+        window_target,
+        app,
+        event::WindowEvent::PinchGesture {
+            device_id: event::DeviceId(DeviceId(0)),
+            delta: 0.0,
+            phase: event::TouchPhase::Ended,
+        },
+    );
+}
+
+/// The ArkUI pinch gesture (Touchpad tool only): its cumulative scale feeds
+/// [`emit_pinch`]; the pointer fields carry no routing information here.
+fn handle_pinch_gesture<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+    event: &oha::PinchGestureEvent,
+) {
+    match event.phase {
+        oha::GesturePhase::Start | oha::GesturePhase::Update => {
+            emit_pinch(window_target, app, input, f64::from(event.scale));
+        }
+        oha::GesturePhase::End | oha::GesturePhase::Cancel => {
+            end_pinch(window_target, app, input);
+        }
+    }
+}
+
 /// Translate a touchpad-driven ArkUI pan gesture into `MouseWheel`.
 ///
 /// On 2-in-1 form factors the touchpad's two-finger scroll never reaches the
@@ -1296,7 +1381,7 @@ fn handle_arkui_input_event<T: 'static>(
 ) {
     match event {
         oha::ArkUiInputEvent::Axis(axis) => {
-            handle_axis_event(window_target, app, &axis);
+            handle_axis_event(window_target, app, input, &axis);
         },
         oha::ArkUiInputEvent::Gesture(gesture) => match gesture {
             oha::GestureEvent::Pan(pan) => {
