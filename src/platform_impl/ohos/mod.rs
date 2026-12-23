@@ -423,14 +423,14 @@ fn single_iteration<T: 'static>(
             // preference follows it (egui-winit maps ThemeChanged to the viewport's
             // system theme).
             let theme = match config.color_mode {
-                oha::ColorMode::Dark => Some(event::Theme::Dark),
-                oha::ColorMode::Light => Some(event::Theme::Light),
+                oha::ColorMode::Dark => Some(Theme::Dark),
+                oha::ColorMode::Light => Some(Theme::Light),
                 _ => None,
             };
             if let Some(theme) = theme {
                 if lock_window_state(&p.window_state).window_created {
                     info!("OHOS theme changed: {theme:?}");
-                    dispatch_window_event(app, window_target, event::WindowEvent::ThemeChanged(theme));
+                    dispatch_window_event(window_target, app, event::WindowEvent::ThemeChanged(theme));
                 }
             }
         },
