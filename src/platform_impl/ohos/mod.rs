@@ -231,7 +231,7 @@ struct InputState {
     /// A touchpad pinch is in progress: its fingers are the zoom's, not a scroll's.
     pinch_active: bool,
     /// The last pinch scale, for the per-event ratio (ArkUI reports a cumulative scale).
-    pinch_last_scale: f32,
+    pinch_last_scale: f64,
 }
 
 /// Surface state shared between the ability callbacks and the winit
@@ -1174,59 +1174,6 @@ fn handle_axis_event<T: 'static>(
             } else {
                 touch_phase_from_arkui(event.pointer.action)
             },
-        },
-    );
-}
-
-/// Translate the touchpad's two-finger pinch into winit's `PinchGesture`.
-///
-/// ArkUI reports a cumulative scale; winit's delta is the logarithm of the factor since
-/// the previous event (egui applies `exp(delta)`). A touch screen's pinch is the raw
-/// multi-touch stream's; only the touchpad tool is translated here.
-fn handle_pinch_gesture<T: 'static>(
-    window_target: &event_loop::ActiveEventLoop,
-    app: &mut dyn ApplicationHandler<T>,
-    input: &mut InputState,
-    event: &oha::PinchGestureEvent,
-) {
-    if event.pointer.tool_type != UIInputToolType::Touchpad {
-        return;
-    }
-    let phase = match event.phase {
-        oha::GesturePhase::Start => event::TouchPhase::Started,
-        oha::GesturePhase::Update => event::TouchPhase::Moved,
-        oha::GesturePhase::End => event::TouchPhase::Ended,
-        oha::GesturePhase::Cancel => event::TouchPhase::Cancelled,
-    };
-    let scale = if event.scale > 0.0 { event.scale } else { 1.0 };
-    let delta = match event.phase {
-        oha::GesturePhase::Start => {
-            input.pinch_active = true;
-            input.pinch_last_scale = scale;
-            0.0
-        }
-        oha::GesturePhase::Update => {
-            let previous = if input.pinch_last_scale > 0.0 { input.pinch_last_scale } else { 1.0 };
-            input.pinch_last_scale = scale;
-            f64::from((scale / previous).ln())
-        }
-        _ => {
-            input.pinch_active = false;
-            input.pinch_last_scale = 1.0;
-            0.0
-        }
-    };
-    info!(
-        "OHOS pinch: phase={:?} scale={scale:.3} delta={delta:.4}",
-        event.phase
-    );
-    dispatch_window_event(
-        window_target,
-        app,
-        event::WindowEvent::PinchGesture {
-            device_id: event::DeviceId(DeviceId(0)),
-            delta,
-            phase,
         },
     );
 }
