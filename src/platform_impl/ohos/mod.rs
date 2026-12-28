@@ -988,6 +988,9 @@ fn emit_synthetic_key<T: 'static>(
     info!("OHOS synthetic key: {keycode:?}");
     for state in [event::ElementState::Pressed, event::ElementState::Released] {
         sync_key_state(input, keycode, state);
+        // These keys are the IME panel asking for a real edit (Backspace, Enter,
+        // Copy/Paste, Select-All), not winit's focus-change placeholders.
+        // egui-winit drops synthetic *presses* outright, so mark them real.
         emit_key_event(
             window_target,
             app,
@@ -995,7 +998,7 @@ fn emit_synthetic_key<T: 'static>(
             keycode,
             state,
             event::DeviceId(DeviceId::dummy()),
-            true,
+            false,
             None,
         );
     }
