@@ -985,6 +985,7 @@ fn emit_synthetic_key<T: 'static>(
     input: &mut InputState,
     keycode: Keycode,
 ) {
+    info!("OHOS synthetic key: {keycode:?}");
     for state in [event::ElementState::Pressed, event::ElementState::Released] {
         sync_key_state(input, keycode, state);
         emit_key_event(
@@ -1052,6 +1053,17 @@ fn handle_ime_event<T: 'static>(
     input: &mut InputState,
     event: oha::ImeEvent,
 ) {
+    // Temporary: the TOC editor reported that Backspace and Enter from the IME
+    // panel do nothing; this says which ImeEvents the panel actually sends.
+    match &event {
+        oha::ImeEvent::TextInputEvent(data) => info!("OHOS ime: text {:?}", data.text),
+        oha::ImeEvent::PreviewTextEvent { text, .. } => info!("OHOS ime: preedit {text:?}"),
+        oha::ImeEvent::FinishPreviewEvent => info!("OHOS ime: finish-preview"),
+        oha::ImeEvent::BackspaceEvent(count) => info!("OHOS ime: backspace x{count}"),
+        oha::ImeEvent::DeleteForwardEvent(count) => info!("OHOS ime: delete-forward x{count}"),
+        oha::ImeEvent::EnterEvent(_) => info!("OHOS ime: enter"),
+        other => info!("OHOS ime: {other:?}"),
+    }
     match event {
         oha::ImeEvent::TextInputEvent(data) => {
             dispatch_window_event(
