@@ -296,10 +296,38 @@ fn dispatch_focused<T: 'static>(
     app: &mut dyn ApplicationHandler<T>,
     window_target: &event_loop::ActiveEventLoop,
     p: &ActiveEventLoop,
-    state: &IterationState,
+    state: &mut IterationState,
     focused: bool,
 ) {
     HAS_FOCUS.store(focused, Ordering::Relaxed);
+    // The release of a key or button pressed here may go to another window.
+    // Keeping it "down" would turn the next wheel or touchpad pan into a zoom
+    // (Ctrl+wheel) and eat clicks (a held button reads as a drag), so the
+    // focus loss drops the whole held state.
+    if !focused {
+        let input = &mut state.input;
+        let before = input.modifiers;
+        input.lshift = false;
+        input.rshift = false;
+        input.lctrl = false;
+        input.rctrl = false;
+        input.lalt = false;
+        input.ralt = false;
+        input.lmeta = false;
+        input.rmeta = false;
+        input.modifiers = ModifiersState::empty();
+        input.mouse_button_down = false;
+        input.pinch_active = false;
+        input.pinch_last_scale = 1.0;
+        input.pressed_keys.clear();
+        if before != input.modifiers {
+            dispatch_window_event(
+                window_target,
+                app,
+                event::WindowEvent::ModifiersChanged(input.modifiers.into()),
+            );
+        }
+    }
     // Focus flips arrive before the user's window exists (startup order is
     // GainedFocus -> Resume) and while suspended; delivering `Focused` then
     // would hit consumers (eframe) in a state where they treat any
@@ -758,7 +786,7 @@ fn handle_mouse_event<T: 'static>(
 ) {
     let device_id = event::DeviceId(DeviceId(0));
     let position = PhysicalPosition::new(f64::from(mouse_event.x), f64::from(mouse_event.y));
-    info!(
+    trace!(
         "OHOS mouse: {:?} ({:.1},{:.1}) btn={:?}",
         mouse_event.action, mouse_event.x, mouse_event.y, mouse_event.button
     );
@@ -1261,6 +1289,10 @@ fn handle_pinch_gesture<T: 'static>(
     input: &mut InputState,
     event: &oha::PinchGestureEvent,
 ) {
+    info!(
+        "OHOS pinch: tool={:?} phase={:?} scale={:.3} delta={:.3}",
+        event.pointer.tool_type, event.phase, event.scale, event.delta_scale
+    );
     match event.phase {
         oha::GesturePhase::Start | oha::GesturePhase::Update => {
             emit_pinch(window_target, app, input, f64::from(event.scale));
@@ -1727,7 +1759,16 @@ impl Window {
 
     pub fn set_ime_cursor_area(&self, _position: Position, _size: Size) {}
 
-    pub fn set_ime_allowed(&self, _allowed: bool) {}
+    pub fn set_ime_allowed(&self, allowed: bool) {
+        // A text field took (or lost) focus: attach the native editor and show the
+        // system keyboard through it, or hide the keyboard without detaching. The
+        // IME controller lives on the ability, reachable through the global slot.
+        let app = OPENHARMONY_APP.lock().ok().and_then(|slot| slot.clone());
+        let Some(app) = app else { return };
+        if let Err(error) = app.set_ime_enabled(0, allowed) {
+            info!("OHOS IME: {error}");
+        }
+    }
 
     pub fn set_ime_purpose(&self, _purpose: ImePurpose) {}
 
