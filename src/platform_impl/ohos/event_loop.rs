@@ -985,7 +985,6 @@ fn emit_synthetic_key<T: 'static>(
     input: &mut InputState,
     keycode: Keycode,
 ) {
-    info!("OHOS synthetic key: {keycode:?}");
     for state in [event::ElementState::Pressed, event::ElementState::Released] {
         sync_key_state(input, keycode, state);
         // These keys are the IME panel asking for a real edit (Backspace, Enter,
@@ -1056,17 +1055,6 @@ fn handle_ime_event<T: 'static>(
     input: &mut InputState,
     event: oha::ImeEvent,
 ) {
-    // Temporary: the TOC editor reported that Backspace and Enter from the IME
-    // panel do nothing; this says which ImeEvents the panel actually sends.
-    match &event {
-        oha::ImeEvent::TextInputEvent(data) => info!("OHOS ime: text {:?}", data.text),
-        oha::ImeEvent::PreviewTextEvent { text, .. } => info!("OHOS ime: preedit {text:?}"),
-        oha::ImeEvent::FinishPreviewEvent => info!("OHOS ime: finish-preview"),
-        oha::ImeEvent::BackspaceEvent(count) => info!("OHOS ime: backspace x{count}"),
-        oha::ImeEvent::DeleteForwardEvent(count) => info!("OHOS ime: delete-forward x{count}"),
-        oha::ImeEvent::EnterEvent(_) => info!("OHOS ime: enter"),
-        other => info!("OHOS ime: {other:?}"),
-    }
     match event {
         oha::ImeEvent::TextInputEvent(data) => {
             dispatch_window_event(
@@ -1192,7 +1180,7 @@ fn handle_axis_event<T: 'static>(
     }
     end_pinch(window_target, app, input);
     let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
-    info!(
+    trace!(
         "OHOS axis: tool={:?} action={:?} ({:.1},{:.1}) dx={:.2} dy={:.2} step={} src={:?}",
         event.pointer.tool_type,
         event.pointer.action,
@@ -1304,7 +1292,7 @@ fn handle_pinch_gesture<T: 'static>(
     input: &mut InputState,
     event: &oha::PinchGestureEvent,
 ) {
-    info!(
+    trace!(
         "OHOS pinch: tool={:?} phase={:?} scale={:.3} delta={:.3}",
         event.pointer.tool_type, event.phase, event.scale, event.delta_scale
     );
@@ -1346,7 +1334,7 @@ fn handle_pan_gesture<T: 'static>(
         return;
     }
     let scale = lock_window_state(&p.window_state).scale_factor;
-    info!(
+    trace!(
         "OHOS pan: phase={:?} d=({:.1},{:.1}) off=({:.1},{:.1}) v=({:.1},{:.1}) @ scale {:.2}",
         event.phase,
         event.delta_x,
