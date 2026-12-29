@@ -929,6 +929,63 @@ fn update_modifiers(input: &mut InputState, keycode: Keycode, state: event::Elem
     input.modifiers = modifiers;
 }
 
+fn input_key_pressed(state: *mut ohos_multi_modal_input_sys::Input_KeyState, key_code: i32) -> Option<bool> {
+    unsafe {
+        ohos_multi_modal_input_sys::OH_Input_SetKeyCode(state, key_code);
+        if ohos_multi_modal_input_sys::OH_Input_GetKeyState(state)
+            != ohos_multi_modal_input_sys::Input_Result_INPUT_SUCCESS
+        {
+            return None;
+        }
+        Some(
+            ohos_multi_modal_input_sys::OH_Input_GetKeyPressed(state)
+                == ohos_multi_modal_input_sys::Input_KeyStateAction_KEY_PRESSED,
+        )
+    }
+}
+
+fn reconcile_released_modifiers<T: 'static>(
+    window_target: &event_loop::ActiveEventLoop,
+    app: &mut dyn ApplicationHandler<T>,
+    input: &mut InputState,
+) {
+    use ohos_multi_modal_input_sys as input_sys;
+    if input.modifiers.is_empty() {
+        return;
+    }
+    let state = unsafe { input_sys::OH_Input_CreateKeyState() };
+    if state.is_null() {
+        return;
+    }
+    let before = input.modifiers;
+    let held = [
+        (input_sys::Input_KeyCode_KEYCODE_SHIFT_LEFT, Keycode::ShiftLeft, input.lshift),
+        (input_sys::Input_KeyCode_KEYCODE_SHIFT_RIGHT, Keycode::ShiftRight, input.rshift),
+        (input_sys::Input_KeyCode_KEYCODE_CTRL_LEFT, Keycode::CtrlLeft, input.lctrl),
+        (input_sys::Input_KeyCode_KEYCODE_CTRL_RIGHT, Keycode::CtrlRight, input.rctrl),
+        (input_sys::Input_KeyCode_KEYCODE_ALT_LEFT, Keycode::AltLeft, input.lalt),
+        (input_sys::Input_KeyCode_KEYCODE_ALT_RIGHT, Keycode::AltRight, input.ralt),
+        (input_sys::Input_KeyCode_KEYCODE_META_LEFT, Keycode::MetaLeft, input.lmeta),
+        (input_sys::Input_KeyCode_KEYCODE_META_RIGHT, Keycode::MetaRight, input.rmeta),
+    ];
+    for (code, keycode, tracked) in held {
+        if tracked && input_key_pressed(state, code) == Some(false) {
+            update_modifiers(input, keycode, event::ElementState::Released);
+            input.pressed_keys.retain(|pressed| *pressed != keycode);
+        }
+    }
+    let mut raw_state = state;
+    unsafe { input_sys::OH_Input_DestroyKeyState(&mut raw_state) };
+    if before != input.modifiers {
+        log::info!("OHOS: reconciled released modifiers before wheel input");
+        dispatch_window_event(
+            window_target,
+            app,
+            event::WindowEvent::ModifiersChanged(input.modifiers.into()),
+        );
+    }
+}
+
 /// Translate a physical key transition into `KeyboardInput` (plus a leading
 /// `ModifiersChanged` when a modifier slot flipped).
 fn emit_key_event<T: 'static>(
@@ -1179,6 +1236,7 @@ fn handle_axis_event<T: 'static>(
         return;
     }
     end_pinch(window_target, app, input);
+    reconcile_released_modifiers(window_target, app, input);
     let mouse_wheel = event.pointer.tool_type == UIInputToolType::Mouse;
     trace!(
         "OHOS axis: tool={:?} action={:?} ({:.1},{:.1}) dx={:.2} dy={:.2} step={} src={:?}",
@@ -1316,12 +1374,13 @@ fn handle_pan_gesture<T: 'static>(
     window_target: &event_loop::ActiveEventLoop,
     app: &mut dyn ApplicationHandler<T>,
     p: &ActiveEventLoop,
-    input: &InputState,
+    input: &mut InputState,
     event: &oha::PanGestureEvent,
 ) {
     if event.pointer.tool_type != UIInputToolType::Touchpad {
         return;
     }
+    reconcile_released_modifiers(window_target, app, input);
     // A pinch in progress owns its two fingers; panning with them must not scroll.
     if input.pinch_active {
         return;
