@@ -977,7 +977,7 @@ fn reconcile_released_modifiers<T: 'static>(
     let mut raw_state = state;
     unsafe { input_sys::OH_Input_DestroyKeyState(&mut raw_state) };
     if before != input.modifiers {
-        log::info!("OHOS: reconciled released modifiers before wheel input");
+        info!("OHOS: reconciled released modifiers before wheel input");
         dispatch_window_event(
             window_target,
             app,
