@@ -1249,18 +1249,30 @@ fn handle_axis_event<T: 'static>(
         event.scroll_step,
         event.pointer.source_type
     );
-    // A wheel notch arrives as a complete Down/Move/Up sequence in one
-    // frame. It is a discrete scroll, not a touchpad gesture, so only the
-    // Move segment carries the notch.
-    if mouse_wheel && event.pointer.action != UIInputAction::Move {
-        return;
+    let (raw_x, raw_y) = if mouse_wheel
+        && event.delta_x == 0.0
+        && event.delta_y == 0.0
+        && event.scroll_step != 0
+    {
+        (0.0, f64::from(event.scroll_step) * 15.0)
+    } else {
+        (event.delta_x, event.delta_y)
+    };
+    if mouse_wheel {
+        info!(
+            "OHOS mouse wheel: action={:?} delta=({raw_x:.3},{raw_y:.3}) step={} src={:?}",
+            event.pointer.action, event.scroll_step, event.pointer.source_type
+        );
+        if raw_x == 0.0 && raw_y == 0.0 {
+            return;
+        }
     }
     // OHOS wheel values are degrees (15 per notch); touchpads use pixels.
     // Positive OHOS values scroll down/right, opposite winit's convention.
     let delta = if mouse_wheel {
         event::MouseScrollDelta::LineDelta(
-            (-event.delta_x / 15.0) as f32,
-            (-event.delta_y / 15.0) as f32,
+            (-raw_x / 15.0) as f32,
+            (-raw_y / 15.0) as f32,
         )
     } else {
         event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
