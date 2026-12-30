@@ -1229,6 +1229,17 @@ fn handle_axis_event<T: 'static>(
     input: &mut InputState,
     event: &oha::AxisEventData,
 ) {
+    info!(
+        "OHOS axis: tool={:?} action={:?} delta=({:.3},{:.3}) step={} pinch={:?} phase={:?} src={:?}",
+        event.pointer.tool_type,
+        event.pointer.action,
+        event.delta_x,
+        event.delta_y,
+        event.scroll_step,
+        event.pinch_scale,
+        event.phase,
+        event.pointer.source_type
+    );
     // The official pinch reading: a two-finger touchpad pinch arrives as an axis
     // carrying the cumulative scale — it zooms and never scrolls.
     if let Some(scale) = event.pinch_scale {
@@ -1390,6 +1401,10 @@ fn handle_pan_gesture<T: 'static>(
     event: &oha::PanGestureEvent,
 ) {
     if event.pointer.tool_type != UIInputToolType::Touchpad {
+        info!(
+            "OHOS non-touchpad pan: tool={:?} phase={:?} delta=({:.2},{:.2}) src={:?}",
+            event.pointer.tool_type, event.phase, event.delta_x, event.delta_y, event.pointer.source_type
+        );
         return;
     }
     reconcile_released_modifiers(window_target, app, input);
