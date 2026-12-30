@@ -1393,12 +1393,17 @@ fn handle_pan_gesture<T: 'static>(
             return;
         }
         reconcile_released_modifiers(window_target, app, input);
+        let scale = lock_window_state(&p.window_state).scale_factor;
+        info!("OHOS mouse pan wheel: dx={dx} dy={dy} scale={scale:.2}");
         dispatch_window_event(
             window_target,
             app,
             event::WindowEvent::MouseWheel {
                 device_id: event::DeviceId(DeviceId(0)),
-                delta: event::MouseScrollDelta::LineDelta(dx, dy),
+                delta: event::MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                    dx * 48.0 * scale,
+                    dy * 48.0 * scale,
+                )),
                 phase: event::TouchPhase::Moved,
             },
         );
