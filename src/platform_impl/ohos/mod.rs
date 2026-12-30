@@ -1229,17 +1229,6 @@ fn handle_axis_event<T: 'static>(
     input: &mut InputState,
     event: &oha::AxisEventData,
 ) {
-    info!(
-        "OHOS axis: tool={:?} action={:?} delta=({:.3},{:.3}) step={} pinch={:?} phase={:?} src={:?}",
-        event.pointer.tool_type,
-        event.pointer.action,
-        event.delta_x,
-        event.delta_y,
-        event.scroll_step,
-        event.pinch_scale,
-        event.phase,
-        event.pointer.source_type
-    );
     // The official pinch reading: a two-finger touchpad pinch arrives as an axis
     // carrying the cumulative scale — it zooms and never scrolls.
     if let Some(scale) = event.pinch_scale {
@@ -1269,14 +1258,8 @@ fn handle_axis_event<T: 'static>(
     } else {
         (event.delta_x, event.delta_y)
     };
-    if mouse_wheel {
-        info!(
-            "OHOS mouse wheel: action={:?} delta=({raw_x:.3},{raw_y:.3}) step={} src={:?}",
-            event.pointer.action, event.scroll_step, event.pointer.source_type
-        );
-        if raw_x == 0.0 && raw_y == 0.0 {
-            return;
-        }
+    if mouse_wheel && raw_x == 0.0 && raw_y == 0.0 {
+        return;
     }
     // OHOS wheel values are degrees (15 per notch); touchpads use pixels.
     // Positive OHOS values scroll down/right, opposite winit's convention.
@@ -1400,11 +1383,28 @@ fn handle_pan_gesture<T: 'static>(
     input: &mut InputState,
     event: &oha::PanGestureEvent,
 ) {
-    if event.pointer.tool_type != UIInputToolType::Touchpad {
-        info!(
-            "OHOS non-touchpad pan: tool={:?} phase={:?} delta=({:.2},{:.2}) src={:?}",
-            event.pointer.tool_type, event.phase, event.delta_x, event.delta_y, event.pointer.source_type
+    if event.pointer.tool_type == UIInputToolType::Mouse {
+        if event.phase != oha::GesturePhase::Start {
+            return;
+        }
+        let dx = if event.delta_x > 0.0 { 1.0 } else if event.delta_x < 0.0 { -1.0 } else { 0.0 };
+        let dy = if event.delta_y > 0.0 { 1.0 } else if event.delta_y < 0.0 { -1.0 } else { 0.0 };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        reconcile_released_modifiers(window_target, app, input);
+        dispatch_window_event(
+            window_target,
+            app,
+            event::WindowEvent::MouseWheel {
+                device_id: event::DeviceId(DeviceId(0)),
+                delta: event::MouseScrollDelta::LineDelta(dx, dy),
+                phase: event::TouchPhase::Moved,
+            },
         );
+        return;
+    }
+    if event.pointer.tool_type != UIInputToolType::Touchpad {
         return;
     }
     reconcile_released_modifiers(window_target, app, input);
