@@ -1394,7 +1394,6 @@ fn handle_pan_gesture<T: 'static>(
         }
         reconcile_released_modifiers(window_target, app, input);
         let scale = lock_window_state(&p.window_state).scale_factor;
-        info!("OHOS mouse pan wheel: dx={dx} dy={dy} scale={scale:.2}");
         dispatch_window_event(
             window_target,
             app,
